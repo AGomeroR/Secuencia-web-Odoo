@@ -4,7 +4,7 @@ Automatically optimize your Odoo eCommerce product display order based on comple
 
 This Python utility analyzes all products in your Odoo instance and intelligently assigns `website_sequence` values, prioritizing products that are active, published, have complete eCommerce information (categories, images, descriptions), and demonstrate strong sales performance.
 
-**Status**: Production Ready | **Python**: 3.7+ | **Version**: 1.0.0
+**Status**: Production Ready | **Python**: 3.7+ | **Version**: 2.0.0
 
 ---
 
@@ -25,14 +25,16 @@ This Python utility analyzes all products in your Odoo instance and intelligentl
 
 ## Features
 
-- ✅ **Intelligent 4-Tier Priority System**: Organizes products by status (Active+Published, Active Only, Published Only, Inactive)
-- ✅ **eCommerce Readiness Criteria**: Evaluates public categories, product images, and website descriptions
-- ✅ **Sales Performance Tie-breaker**: Uses real sales data to prioritize products within the same tier
-- ✅ **Dry-Run Mode**: Preview all changes without applying them to your Odoo instance
-- ✅ **Two-Phase Updates**: Safe mechanism that avoids duplicate sequence number conflicts
+- ✅ **Stock first**: Products available to buy always rank above products without stock
+- ✅ **Only what the shop shows**: Ranks active, sellable, published products; archived and unpublished products are not reordered
+- ✅ **No shared sequences**: Hidden products sitting inside the visible range are moved out before visible products are written
+- ✅ **eCommerce Readiness Criteria**: Public categories, product images and website descriptions (`website_description` or `description_ecommerce`)
+- ✅ **Sales Performance**: Revenue or units sold over the last N days, from confirmed orders (`sale.report`)
+- ✅ **Dry-Run Mode with category preview**: See the top 20 of any category before writing anything
+- ✅ **Single-pass, changed-only updates**: Each product is written once, only if its position changes, best products first
+- ✅ **Parallel writes**: Several workers with automatic retries on network errors
+- ✅ **Lightweight reads**: Images and descriptions are checked with search domains, never downloaded
 - ✅ **Comprehensive Logging**: Detailed file logging and timestamped JSON reports
-- ✅ **Batch Processing**: Efficiently handles large databases with thousands of products
-- ✅ **Progress Indicators**: Real-time feedback with emojis and detailed statistics
 
 ---
 
@@ -195,7 +197,11 @@ This allows you to see exactly what changes will be made before applying them.
 | Option | Short Form | Description |
 |--------|------------|-------------|
 | `--dry-run` | - | Preview changes without applying them to Odoo |
-| `--verbose` | `-v` | Enable detailed logging with eCommerce metrics |
+| `--verbose` | `-v` | Show the top 20 products of the ranking |
+| `--sales-metric revenue\|units` | - | Rank sales by revenue (default) or by units sold |
+| `--sales-days N` | - | Sales window in days (default 365) |
+| `--workers N` | - | Parallel write workers (default 4) |
+| `--preview-category ID` | - | Show the top 20 published products of one eCommerce category (e.g. `277` = Pianos digitales) |
 
 ### Recommended Workflow
 
@@ -220,79 +226,55 @@ python website_sequence_optimizer.py --verbose
 ```
 1. Connect to Odoo with API Key authentication
    ↓
-2. Fetch ALL products (active and inactive) with pagination
+2. Read the products visible in the shop (active, sellable, published) — light fields only
    ↓
-3. Calculate priority score for each product
+3. Check categories, images and descriptions with search domains
    ↓
-4. Sort products by score (highest to lowest)
+4. Read stock (stock.quant) and sales of the last N days (sale.report)
    ↓
-5. Assign incremental sequences (1, 2, 3, ...)
+5. Sort products by the ranking criteria
    ↓
-6. Apply updates in two phases to avoid conflicts
+6. Assign sequences spaced by 10 (10, 20, 30, ...)
    ↓
-7. Generate JSON report and update log file
+7. Move hidden products (archived, unpublished, not sellable) whose sequence
+   falls inside the visible range to the end of the database
+   ↓
+8. Write only the visible products whose sequence changes, best products first
+   ↓
+9. Generate JSON report and update log file
 ```
 
-### Priority Scoring Algorithm
+### Ranking Criteria
 
-The optimizer calculates a score for each product based on multiple criteria:
+Visible products are sorted by these criteria in order; each one only breaks ties of the previous one.
 
-#### Stock (applied first)
+1. **Available to buy.** A product is available if any internal location, in any warehouse of any company (including the Dropshipping warehouse), holds a positive quantity; if it doesn't track inventory (services, consumables); or if it allows ordering when out of stock. Negative stock in one location doesn't cancel out positive stock in another. **Every available product ranks above every product without stock.**
+2. **eCommerce readiness**: number of criteria met out of 3 — public category, image, website description.
+3. **Sales**, last `--sales-days` days of confirmed orders:
+   - `--sales-metric revenue` (default): revenue (tax excluded), then units
+   - `--sales-metric units`: units, then revenue
+4. **List price**, higher first, so products without sales history don't default to the cheapest items.
 
-Products with stock get +1,000,000,000 points, so **every product with stock ranks above every product without stock**. A product counts as in stock if any internal location, in any warehouse of any company (including the Dropshipping warehouse), holds a positive quantity. Negative stock in one location doesn't cancel out positive stock in another. Products that don't track inventory (services, consumables) count as in stock.
+If `sale.report` can't be grouped, the script falls back to the `sales_count` field.
 
-#### Base Score (by Status)
-
-| Status | Base Score | Priority | Icon |
-|--------|-----------|----------|------|
-| **Active + Published** | 10,000,000 | Highest (1st) | 🟢 |
-| **Active Only** | 1,000,000 | 2nd | 🟡 |
-| **Published Only** | 100,000 | 3rd | 🔵 |
-| **Inactive + Unpublished** | 0 | Lowest (4th) | ⚪ |
-
-#### eCommerce Readiness Bonuses
-
-For active or published products, additional points are added:
-
-- ✅ **Has public categories** (`public_categ_ids`): **+100,000 points**
-- ✅ **Has image** (`image_1920`): **+10,000 points**
-- ✅ **Has web description** (`website_description`): **+1,000 points**
-
-#### Sales Performance Tie-breaker
-
-For active products, the sales counter is added directly:
-
-- 📊 **Sales**: **+1 point per unit sold**
-- Uses the `sales_count` field to break ties within the same priority tier
-
-### Example Calculation
+### Example
 
 ```
-Product A: Active + Published + Categories + Image + Description + 50 sales
-Score = 10,000,000 + 100,000 + 10,000 + 1,000 + 50 = 10,111,050
-→ website_sequence = 1 (first position)
-
-Product B: Active + Published + Categories + Image + 20 sales
-Score = 10,000,000 + 100,000 + 10,000 + 20 = 10,110,020
-→ website_sequence = 2 (second position)
-
-Product C: Active Only + Categories + 100 sales
-Score = 1,000,000 + 100,000 + 100 = 1,100,100
-→ website_sequence = 3 (third position)
-
-Product D: Inactive + Unpublished
-Score = 0
-→ website_sequence = [last] (lowest priority)
+Roland RP-107        available · 3/3 · 14,355 € · 22 units  → 10
+Carrillón Ángel      available · 3/3 ·  1,145 € · 49 units  → 20
+Juglar JP-40 strings available · 3/3 ·  1,004 € · 222 units → 30
+Roland FP-10         no stock  · 3/3 ·  3,087 € · 11 units  → after all available products
 ```
 
-### Why Two-Phase Updates?
+With `--sales-metric units` the strings would come first.
 
-To avoid duplicate sequence conflicts during mass update:
+### Hidden Products and Shared Sequences
 
-- **Phase 1**: Moves all products to temporary high sequences (e.g., 50000+)
-- **Phase 2**: Sets final optimized sequences (1, 2, 3, ...)
+Archived, unpublished or non-sellable products are not reordered, but they must never share a number with a visible product. If 4,000 visible products occupy sequences 10–40,000 and an archived product has sequence 625, it is moved **before** any visible product is written: every hidden product inside the visible range is moved after the highest sequence in the database, keeping its relative order. Hidden products already outside the range are not touched. If any of these moves fails, visible products are not written in that run.
 
-This approach prevents uniqueness constraint errors and ensures clean updates.
+### Why Single-Pass Updates?
+
+`website_sequence` has no uniqueness constraint, so products can be written directly to their final position. Version 1 first moved every product to a temporary sequence and then to its final one: twice the writes, and during the whole run the shop showed a scrambled order (products already moved sank to the bottom). Version 2 writes each product once, only when its position changes, starting with the best products, so the top of every category is correct within minutes and later runs only touch what moved.
 
 ---
 
@@ -324,10 +306,10 @@ This approach prevents uniqueness constraint errors and ensures clean updates.
 Contains detailed optimization results with the following fields:
 
 - `timestamp`: ISO date and time of execution
-- `total_products_analyzed`: Total number of products processed
-- `dry_run`: Boolean indicating if it was a test run
-- `updates`: Array with all sequence changes per product
-  - For each product: `id`, `name`, `current_sequence`, `new_sequence`, `criteria_met`, `score`, `active`, `published`
+- `sales_days` / `sales_metric`: Settings used for the run
+- `products`: Array with every visible product in ranking order
+- `hidden_moves`: Hidden products moved out of the visible range (`id`, `name`, `current_sequence`, `new_sequence`)
+  - For each product: `id`, `name`, `current_sequence`, `new_sequence`, `is_change`, `available`, `criteria_met`, `revenue`, `units`, `list_price`
 - `log`: Complete execution log
 
 ### Console Output
@@ -336,16 +318,14 @@ During execution you'll see:
 
 - **Progress indicators** with real-time emojis
 - **Summary statistics**:
-  - Total products in database
-  - Breakdown by status (Active+Published, Active Only, Published Only, Inactive)
+  - Products visible in the shop
   - Products with categories, images, descriptions
-  - Total products to update
-  - Products with sequence changes
-- **Product preview** (in verbose mode):
-  - Top 10 highest priority products
-  - Sequence changes (before → after)
-  - Criteria met (X/3)
-  - Status indicators with emojis
+  - Products with stock and with sales data
+  - Hidden products moved out of the visible range
+  - Products with sequence changes, write speed and time left
+- **Product preview** (with `--verbose` or `--preview-category`):
+  - Top 20 products with their new sequence
+  - Revenue and units sold, criteria met (X/3), and `[sin stock]` flag
 - **Warnings or errors** encountered during processing
 
 ---
@@ -384,27 +364,24 @@ During execution you'll see:
 - Or create a dedicated admin user with full permissions
 - Verify user is not restricted to specific companies/warehouses
 
-#### 4. Script Hangs or Times Out
+#### 4. Script Is Slow
 
-**Cause**: Large product dataset or slow network connection
+**Cause**: Each write is one XML-RPC call; speed depends on the server and the network
 
 **Solution**:
-- Script handles batches of 500 products automatically
-- For large databases (10,000+ products), execution can take 10-30 minutes
-- Check your internet connection speed
-- Includes 0.5-second delay between batches by design (gentle on server)
-- If it persists, consider running during off-peak hours
+- Only products whose position changes are written; later runs are much faster than the first one
+- Increase `--workers` (e.g. 6–8) if the server handles it; lower it if you see timeouts or 502 errors
+- Run during off-peak hours
 
-#### 5. "Phase 1 failed for product X: ..."
+#### 5. "❌ product X: ..." in the log
 
-**Cause**: Temporary sequence update failed for specific product
+**Cause**: The write failed for a specific product (network errors are retried 3 times)
 
 **Solution**:
 - Check Odoo server status
-- Verify product hasn't been deleted
-- Look for conflicting rules/constraints on `website_sequence` field
-- Try running again later
-- Review full error message in log file
+- Look for conflicting rules/constraints on `website_sequence`
+- Run again: only the products still out of place are written
+- Review the full error message in the log file
 
 #### 6. Some Products Not Getting Optimized
 

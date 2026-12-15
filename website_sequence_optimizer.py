@@ -2,591 +2,410 @@
 # -*- coding: utf-8 -*-
 
 """
-Website Sequence Optimizer for Odoo
-Optimizes product website_sequence based on eCommerce readiness and sales performance
+Website Sequence Optimizer for Odoo (v2)
+Optimizes product website_sequence ("Destacado" order in the shop).
 
-Priority criteria (lower sequence = higher priority):
-0. Products with stock always rank above products without stock.
-   "In stock" = positive quantity in any internal location of any warehouse
-   (all companies, including the Dropshipping warehouse). Products that do
-   not track inventory (services, consumables) count as in stock.
-1. Products with public_categ_ids, image_1920, and website_description
-2. Within same priority level, sort by sales performance (descending)
+Only products visible in the shop (active, sellable, published) are ranked.
+They get sequences 10, 20, 30 ... up to the end of the visible block.
+Before writing them, any hidden product (archived, unpublished or not
+sellable) whose sequence falls inside that block is moved after the highest
+sequence in the database, keeping its relative order, so no visible product
+ever shares its number with a hidden one.
+
+Ranking of visible products (first criterion wins, the next ones break ties):
+1. Available to buy: positive stock in any internal location of any company
+   (including the Dropshipping warehouse), products that don't track inventory,
+   or products that allow ordering when out of stock.
+2. eCommerce readiness: number of criteria met (public category, image,
+   website description).
+3. Sales over the last N days from sale.report (confirmed orders).
+   Metric selectable with --sales-metric:
+     revenue (default): revenue first, then units
+     units:             units first, then revenue
+4. List price (higher first), so products with no sales history do not
+   default to the cheapest items.
+
+Writes happen once per product, only when the sequence changes, in ranking
+order (best products are fixed first), using a few parallel workers.
 
 Usage:
-    python website_sequence_optimizer.py                # Run optimization
-    python website_sequence_optimizer.py --dry-run      # Preview changes only
-    python website_sequence_optimizer.py --verbose      # Detailed logging
+    python website_sequence_optimizer.py --dry-run          # Preview only
+    python website_sequence_optimizer.py                    # Apply
+    python website_sequence_optimizer.py --verbose          # Show the top 20
+    python website_sequence_optimizer.py --sales-metric units
+    python website_sequence_optimizer.py --dry-run --preview-category 277
 """
 
-import xmlrpc.client
-import os
-import sys
 import argparse
 import json
-from datetime import datetime
+import os
+import sys
+import threading
+import time
+import xmlrpc.client
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+
 from dotenv import load_dotenv
 
-# Load environment variables
 load_dotenv()
 
-# Odoo configuration from .env
 ODOO_URL = os.getenv('ODOO_URL')
 ODOO_DATABASE = os.getenv('ODOO_DB')
 ODOO_USERNAME = os.getenv('ODOO_USER')
 ODOO_API_KEY = os.getenv('ODOO_API_KEY')
 
-# Configuration
-BATCH_SIZE = 50  # Number of products to update per batch
-# Bonus for products with stock. Larger than any other possible score, so every
-# product with stock ranks above every product without stock.
-IN_STOCK_BONUS = 1000000000
 LOG_FILE = "website_sequence_optimization.log"
+READ_BATCH = 2000          # ids/records per read call (no images are downloaded)
+SEQUENCE_STEP = 10         # gaps let you insert a product by hand between two others
+DEFAULT_SALES_DAYS = 365
+DEFAULT_WORKERS = 4
+WRITE_RETRIES = 3
+ALL_CONTEXT = {'active_test': False}   # include archived products in searches
+
+# Products the shop can show
+VISIBLE_DOMAIN = [('active', '=', True), ('sale_ok', '=', True), ('is_published', '=', True)]
+HIDDEN_DOMAIN = ['|', '|', ('active', '=', False), ('sale_ok', '=', False), ('is_published', '=', False)]
+
 
 class WebsiteSequenceOptimizer:
-    def __init__(self, dry_run=False, verbose=False):
+    def __init__(self, dry_run=False, verbose=False, workers=DEFAULT_WORKERS,
+                 sales_days=DEFAULT_SALES_DAYS, sales_metric='revenue', preview_category=None):
         self.dry_run = dry_run
         self.verbose = verbose
-        self.url = None
-        self.db = None
-        self.username = None
-        self.api_key = None
+        self.workers = max(1, workers)
+        self.sales_days = sales_days
+        self.sales_metric = sales_metric
+        self.preview_category = preview_category
         self.uid = None
-        self.models = None
-        self.common = None
         self.optimization_log = []
-        self.stocked_template_ids = set()
-        
+        self._local = threading.local()
+        self._log_lock = threading.Lock()
+
+    # ------------------------------------------------------------------ utils
     def log(self, message, level="INFO"):
-        """Log message with timestamp"""
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log_entry = f"[{timestamp}] {level}: {message}"
-        
-        print(log_entry)
-        self.optimization_log.append(log_entry)
-        
-        # Write to log file
-        try:
-            with open(LOG_FILE, 'a', encoding='utf-8') as f:
-                f.write(log_entry + "\n")
-        except Exception as e:
-            print(f"Warning: Could not write to log file: {e}")
-    
-    def connect(self):
-        """Establish connection to Odoo using API key authentication"""
-        self.log("🔗 Connecting to Odoo...")
-        
-        # Validate configuration
-        if not all([ODOO_URL, ODOO_DATABASE, ODOO_USERNAME, ODOO_API_KEY]):
-            missing = []
-            if not ODOO_URL: missing.append("ODOO_URL")
-            if not ODOO_DATABASE: missing.append("ODOO_DB")
-            if not ODOO_USERNAME: missing.append("ODOO_USER")
-            if not ODOO_API_KEY: missing.append("ODOO_API_KEY")
-            
-            raise Exception(f"Missing environment variables: {', '.join(missing)}")
-        
-        self.url = ODOO_URL
-        self.db = ODOO_DATABASE
-        self.username = ODOO_USERNAME
-        self.api_key = ODOO_API_KEY
-        
-        try:
-            # Connect to Odoo
-            self.common = xmlrpc.client.ServerProxy(f'{self.url}/xmlrpc/2/common')
-            self.models = xmlrpc.client.ServerProxy(f'{self.url}/xmlrpc/2/object')
-            
-            # Authenticate with API key
-            self.uid = self.common.authenticate(self.db, self.username, self.api_key, {})
-            
-            if not self.uid:
-                raise Exception("Authentication failed. Check your API key and credentials.")
-            
-            self.log(f"✅ Connected successfully to Odoo as user ID: {self.uid}")
-            
-            # Test the connection with a simple call
+        entry = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {level}: {message}"
+        with self._log_lock:
+            print(entry)
+            self.optimization_log.append(entry)
             try:
-                version_info = self.common.version()
-                self.log(f"✅ Server version: {version_info.get('server_version', 'Unknown')}")
-            except Exception as test_error:
-                self.log(f"⚠️ Warning: Connection test failed: {test_error}")
-            
-            # Verify permissions
-            access_rights = self.models.execute_kw(
-                self.db, self.uid, self.api_key,
-                'product.template', 'check_access_rights',
-                ['write'], {'raise_exception': False}
-            )
-            
-            if not access_rights:
-                raise Exception("User does not have write permissions on product.template")
-            
-            self.log("✅ Write permissions verified")
-            return True
-            
-        except Exception as e:
-            self.log(f"❌ Connection error: {e}", "ERROR")
-            return False
-    
-    def fetch_all_products(self):
-        """Fetch ALL products (active and inactive) with pagination to handle large datasets"""
-        self.log("📋 Fetching ALL products (active and inactive)...")
-        
-        try:
-            # Fields needed for optimization
-            fields = [
-                'id', 'name', 'website_sequence', 'website_published', 'active',
-                'public_categ_ids', 'image_1920', 'website_description',
-                'sales_count', 'sale_ok', 'is_storable'
-            ]
-            
-            # First, count total products
-            total_count = self.models.execute_kw(
-                self.db, self.uid, self.api_key,
-                'product.template', 'search_count',
-                [[]]  # Empty domain = count all products
-            )
-            
-            self.log(f"📊 Total products in database: {total_count}")
-            
-            # Fetch products in batches to avoid server timeout
-            batch_size = 500  # Smaller batches to avoid 502 errors
-            all_products = []
-            
-            for offset in range(0, total_count, batch_size):
-                batch_num = offset // batch_size + 1
-                total_batches = (total_count + batch_size - 1) // batch_size
-                
-                self.log(f"📦 Fetching batch {batch_num}/{total_batches} (products {offset+1}-{min(offset+batch_size, total_count)})")
-                
-                try:
-                    batch_products = self.models.execute_kw(
-                        self.db, self.uid, self.api_key,
-                        'product.template', 'search_read',
-                        [[]],  # Empty domain = get all products
-                        {
-                            'fields': fields,
-                            'limit': batch_size,
-                            'offset': offset
-                        }
-                    )
-                    
-                    all_products.extend(batch_products)
-                    self.log(f"   ✅ Fetched {len(batch_products)} products")
-                    
-                    # Small delay between batches to be gentle on the server
-                    if batch_num < total_batches:
-                        import time
-                        time.sleep(0.5)
-                        
-                except Exception as batch_error:
-                    self.log(f"   ❌ Error fetching batch {batch_num}: {batch_error}", "ERROR")
-                    # Continue with other batches
-                    continue
-            
-            self.log(f"✅ Successfully fetched {len(all_products)} total products")
-            
-            if self.verbose and all_products:
-                # Statistics breakdown
-                active_count = sum(1 for p in all_products if p.get('active'))
-                published_count = sum(1 for p in all_products if p.get('website_published'))
-                with_categories = sum(1 for p in all_products if p.get('public_categ_ids'))
-                with_images = sum(1 for p in all_products if p.get('image_1920'))
-                with_descriptions = sum(1 for p in all_products if p.get('website_description') and str(p['website_description']).strip())
-                
-                self.log(f"📊 Active products: {active_count}")
-                self.log(f"📊 Website published products: {published_count}")
-                self.log(f"📊 Products with eCommerce categories: {with_categories}")
-                self.log(f"📊 Products with images: {with_images}")
-                self.log(f"📊 Products with descriptions: {with_descriptions}")
-            
-            return all_products
-            
-        except Exception as e:
-            self.log(f"❌ Error fetching products: {e}", "ERROR")
-            self.log("💡 Try running again - this might be a temporary server issue")
-            return []
-    
+                with open(LOG_FILE, 'a', encoding='utf-8') as f:
+                    f.write(entry + "\n")
+            except Exception as e:
+                print(f"Warning: Could not write to log file: {e}")
+
+    @property
+    def models(self):
+        # ServerProxy is not thread-safe: one per thread
+        if not hasattr(self._local, 'models'):
+            self._local.models = xmlrpc.client.ServerProxy(
+                f'{ODOO_URL}/xmlrpc/2/object', allow_none=True)
+        return self._local.models
+
+    def call(self, model, method, args, kwargs=None):
+        return self.models.execute_kw(ODOO_DATABASE, self.uid, ODOO_API_KEY,
+                                      model, method, args, kwargs or {})
+
+    def search_ids(self, model, domain):
+        return set(self.call(model, 'search', [domain], {'context': ALL_CONTEXT}))
+
+    # ------------------------------------------------------------ connection
+    def connect(self):
+        self.log("🔗 Connecting to Odoo...")
+        missing = [n for n, v in (('ODOO_URL', ODOO_URL), ('ODOO_DB', ODOO_DATABASE),
+                                  ('ODOO_USER', ODOO_USERNAME), ('ODOO_API_KEY', ODOO_API_KEY)) if not v]
+        if missing:
+            raise Exception(f"Missing environment variables: {', '.join(missing)}")
+        common = xmlrpc.client.ServerProxy(f'{ODOO_URL}/xmlrpc/2/common')
+        self.uid = common.authenticate(ODOO_DATABASE, ODOO_USERNAME, ODOO_API_KEY, {})
+        if not self.uid:
+            raise Exception("Authentication failed. Check your API key and credentials.")
+        self.log(f"✅ Connected as user ID {self.uid} "
+                 f"(server {common.version().get('server_version', '?')})")
+        if not self.call('product.template', 'check_access_rights', ['write'],
+                         {'raise_exception': False}):
+            raise Exception("User does not have write permissions on product.template")
+        self.log("✅ Write permissions verified")
+
+    # ------------------------------------------------------------- fetching
+    def fetch_visible_products(self):
+        """Products visible in the shop. Light fields only: images and
+        descriptions are checked with search domains instead of downloading
+        them (v1 downloaded every image_1920)."""
+        ids = sorted(self.search_ids('product.template', VISIBLE_DOMAIN))
+        self.log(f"📋 {len(ids)} products are visible in the shop (active, sellable, published)")
+        fields = ['name', 'website_sequence', 'is_storable',
+                  'allow_out_of_stock_order', 'list_price', 'public_categ_ids']
+        products = []
+        for i in range(0, len(ids), READ_BATCH):
+            products.extend(self.call('product.template', 'read', [ids[i:i + READ_BATCH]],
+                                      {'fields': fields, 'context': ALL_CONTEXT}))
+        return products
+
+    def fetch_readiness_sets(self):
+        has_categ = self.search_ids('product.template', VISIBLE_DOMAIN + [('public_categ_ids', '!=', False)])
+        has_image = self.search_ids('product.template', VISIBLE_DOMAIN + [('image_1920', '!=', False)])
+        # Odoo 17+ may use description_ecommerce; older themes use website_description
+        fields = self.call('product.template', 'fields_get', [], {'attributes': ['type']})
+        desc_fields = [f for f in ('website_description', 'description_ecommerce') if f in fields]
+        has_desc = set()
+        for f in desc_fields:
+            has_desc |= self.search_ids('product.template', VISIBLE_DOMAIN + [(f, '!=', False)])
+        self.log(f"📊 Readiness: {len(has_categ)} with category, {len(has_image)} with image, "
+                 f"{len(has_desc)} with description ({', '.join(desc_fields)})")
+        return has_categ, has_image, has_desc
+
     def fetch_stocked_template_ids(self):
-        """Return the IDs of product templates with positive stock in any internal location.
-
-        Covers every warehouse of every company the user can access, including the
-        Dropshipping warehouse. A location with negative stock does not cancel out
-        positive stock elsewhere.
-        """
-        self.log("📦 Fetching stock levels from all internal locations...")
-
-        company_ids = self.models.execute_kw(
-            self.db, self.uid, self.api_key,
-            'res.users', 'read', [[self.uid]], {'fields': ['company_ids']}
-        )[0]['company_ids']
+        """Positive quantity in any internal location, all companies."""
+        company_ids = self.call('res.users', 'read', [[self.uid]],
+                                {'fields': ['company_ids']})[0]['company_ids']
         context = {'allowed_company_ids': company_ids}
         domain = [('location_id.usage', '=', 'internal'), ('quantity', '>', 0)]
-
-        total = self.models.execute_kw(
-            self.db, self.uid, self.api_key,
-            'stock.quant', 'search_count', [domain], {'context': context}
-        )
-
-        stocked = set()
-        batch_size = 2000
-        for offset in range(0, total, batch_size):
-            quants = self.models.execute_kw(
-                self.db, self.uid, self.api_key,
-                'stock.quant', 'search_read', [domain],
-                {'fields': ['product_tmpl_id'], 'limit': batch_size,
-                 'offset': offset, 'order': 'id', 'context': context}
-            )
+        stocked, offset = set(), 0
+        while True:
+            quants = self.call('stock.quant', 'search_read', [domain],
+                               {'fields': ['product_tmpl_id'], 'limit': READ_BATCH,
+                                'offset': offset, 'order': 'id', 'context': context})
             stocked.update(q['product_tmpl_id'][0] for q in quants if q.get('product_tmpl_id'))
-
-        self.log(f"✅ {len(stocked)} products have stock ({total} stock records, {len(company_ids)} companies)")
+            if len(quants) < READ_BATCH:
+                break
+            offset += READ_BATCH
+        self.log(f"📦 {len(stocked)} products have stock ({len(company_ids)} companies)")
         return stocked
 
-    def has_stock(self, product):
-        """Products that don't track inventory (services, consumables) are always available."""
-        if not product.get('is_storable'):
-            return True
-        return product['id'] in self.stocked_template_ids
+    def fetch_sales(self):
+        """Revenue and units per template over the last N days, confirmed orders only.
+        Returns None if sale.report cannot be grouped (falls back to sales_count)."""
+        since = (datetime.now() - timedelta(days=self.sales_days)).strftime('%Y-%m-%d')
+        domain = [('state', '=', 'sale'), ('date', '>=', since)]
+        try:
+            groups = self.call('sale.report', 'read_group',
+                               [domain, ['price_subtotal:sum', 'product_uom_qty:sum'], ['product_tmpl_id']],
+                               {'lazy': False})
+        except xmlrpc.client.Fault as e:
+            self.log(f"⚠️ sale.report read_group failed ({e.faultString[:120]}); "
+                     f"falling back to sales_count", "WARNING")
+            return None
+        sales = {}
+        for g in groups:
+            if g.get('product_tmpl_id'):
+                sales[g['product_tmpl_id'][0]] = (g.get('price_subtotal') or 0.0,
+                                                  g.get('product_uom_qty') or 0.0)
+        self.log(f"💶 Sales data for {len(sales)} products (last {self.sales_days} days, "
+                 f"ranking by {self.sales_metric})")
+        return sales
 
-    def calculate_priority_score(self, product):
-        """Calculate priority score for a product (higher score = higher priority = lower sequence)"""
-        score = 0
-        criteria_met = 0
-        
-        # Base score for active and published products
-        base_score = 0
-        
-        # Highest priority: Active AND published products
-        if product.get('active') and product.get('website_published'):
-            base_score = 10000000  # 10M base score
-        
-        # Medium priority: Active but not published
-        elif product.get('active') and not product.get('website_published'):
-            base_score = 1000000   # 1M base score
-            
-        # Lower priority: Published but not active
-        elif not product.get('active') and product.get('website_published'):
-            base_score = 100000    # 100K base score
-            
-        # Lowest priority: Neither active nor published
+    # -------------------------------------------------------------- ranking
+    def rank(self, products, stocked, has_categ, has_image, has_desc, sales):
+        if sales is None:  # fallback: units from sales_count
+            sales = {}
+            ids = [p['id'] for p in products]
+            for i in range(0, len(ids), READ_BATCH):
+                for c in self.call('product.template', 'read', [ids[i:i + READ_BATCH]],
+                                   {'fields': ['sales_count'], 'context': ALL_CONTEXT}):
+                    sales[c['id']] = (0.0, c.get('sales_count') or 0.0)
+
+        rows = []
+        for p in products:
+            pid = p['id']
+            available = (not p.get('is_storable')) or p.get('allow_out_of_stock_order') or pid in stocked
+            readiness = (pid in has_categ) + (pid in has_image) + (pid in has_desc)
+            revenue, units = sales.get(pid, (0.0, 0.0))
+            rows.append({
+                'id': pid, 'name': p['name'],
+                'current_sequence': p.get('website_sequence') or 0,
+                'available': bool(available), 'criteria_met': readiness,
+                'revenue': round(revenue, 2), 'units': units,
+                'list_price': p.get('list_price') or 0.0,
+                'public_categ_ids': p.get('public_categ_ids') or [],
+            })
+
+        if self.sales_metric == 'units':
+            sales_key = lambda r: (r['units'], r['revenue'])
         else:
-            base_score = 0         # No base score
-        
-        score = base_score
+            sales_key = lambda r: (r['revenue'], r['units'])
+        rows.sort(key=lambda r: (r['available'], r['criteria_met'],
+                                 *sales_key(r), r['list_price'], -r['id']), reverse=True)
+        for i, r in enumerate(rows, 1):
+            r['new_sequence'] = i * SEQUENCE_STEP
+            r['is_change'] = r['new_sequence'] != r['current_sequence']
 
-        # Stock: every product with stock ranks above every product without stock
-        if self.has_stock(product):
-            score += IN_STOCK_BONUS
+        self.log(f"🎯 Ranked {len(rows)} products: {sum(r['available'] for r in rows)} available, "
+                 f"{sum(r['is_change'] for r in rows)} need a new sequence")
+        for n in (3, 2, 1, 0):
+            self.log(f"   - {sum(r['criteria_met'] == n for r in rows)} with {n}/3 eCommerce criteria")
+        self._preview(rows)
+        return rows
 
-        # eCommerce readiness criteria (only for active/published products)
-        if product.get('active') or product.get('website_published'):
-            if product.get('public_categ_ids'):
-                score += 100000
-                criteria_met += 1
-                
-            if product.get('image_1920'):
-                score += 10000
-                criteria_met += 1
-                
-            if product.get('website_description') and str(product['website_description']).strip():
-                score += 1000
-                criteria_met += 1
-        
-        # Sales performance (only for active products)
-        if product.get('active'):
-            sales_count = product.get('sales_count', 0) or 0
-            score += sales_count
-        
-        return score, criteria_met
-    
-    def optimize_sequences(self, products):
-        """Calculate optimized website sequences for products"""
-        self.log("🎯 Calculating optimized sequences...")
-        
-        # Calculate scores for all products
-        product_scores = []
-        for product in products:
-            score, criteria_met = self.calculate_priority_score(product)
-            product_scores.append({
-                'product': product,
-                'score': score,
-                'criteria_met': criteria_met,
-                'current_sequence': product.get('website_sequence', 0)
-            })
-        
-        # Sort by score (highest first) - these get lowest sequence numbers
-        product_scores.sort(key=lambda x: x['score'], reverse=True)
-        
-        # Assign new sequences to ALL products to ensure proper ordering
-        all_updates = []
-        priority_groups = {3: [], 2: [], 1: [], 0: []}
-        status_groups = {'active_published': [], 'active_only': [], 'published_only': [], 'inactive': []}
-        in_stock_count = 0
-        changes_count = 0
-        
-        for index, item in enumerate(product_scores, 1):
-            new_sequence = index
-            current_sequence = item['current_sequence']
-            criteria_met = item['criteria_met']
-            product = item['product']
-            
-            # Group by criteria met for reporting
-            priority_groups[criteria_met].append(item)
-            
-            if self.has_stock(product):
-                in_stock_count += 1
+    def _preview(self, rows):
+        if not (self.verbose or self.preview_category):
+            return
+        subset, title = rows, "whole shop"
+        if self.preview_category:
+            subset = [r for r in rows if self.preview_category in r['public_categ_ids']]
+            title = f"category {self.preview_category}"
+        self.log(f"📋 Top 20 in {title}:")
+        for r in subset[:20]:
+            flag = "" if r['available'] else " [sin stock]"
+            self.log(f"   {r['new_sequence']:>7} {r['name'][:60]}{flag} | "
+                     f"{r['revenue']:.0f} € / {r['units']:.0f} uds | {r['criteria_met']}/3")
 
-            # Group by status for reporting
-            if product.get('active') and product.get('website_published'):
-                status_groups['active_published'].append(item)
-            elif product.get('active'):
-                status_groups['active_only'].append(item)
-            elif product.get('website_published'):
-                status_groups['published_only'].append(item)
-            else:
-                status_groups['inactive'].append(item)
-            
-            # Track if this is actually a change
-            if new_sequence != current_sequence:
-                changes_count += 1
-            
-            # Add ALL products to updates list (we need to reassign all sequences)
-            all_updates.append({
-                'id': product['id'],
-                'name': product['name'],
-                'current_sequence': current_sequence,
-                'new_sequence': new_sequence,
-                'criteria_met': criteria_met,
-                'score': item['score'],
-                'is_change': new_sequence != current_sequence,
-                'active': product.get('active'),
-                'published': product.get('website_published'),
-                'in_stock': self.has_stock(product)
-            })
-        
-        # Log optimization results
-        self.log(f"🎯 Optimization complete:")
-        self.log(f"   📦 Stock: {in_stock_count} with stock (ranked first), {len(product_scores) - in_stock_count} without stock")
-        self.log(f"   📊 Priority by status:")
-        self.log(f"      - {len(status_groups['active_published'])} Active + Published products (highest priority)")
-        self.log(f"      - {len(status_groups['active_only'])} Active only products")
-        self.log(f"      - {len(status_groups['published_only'])} Published only products")
-        self.log(f"      - {len(status_groups['inactive'])} Inactive products (lowest priority)")
-        
-        self.log(f"   📊 eCommerce readiness:")
-        for criteria_count in [3, 2, 1, 0]:
-            count = len(priority_groups[criteria_count])
-            if count > 0:
-                self.log(f"      - {count} products with {criteria_count}/3 eCommerce criteria")
-        
-        self.log(f"📝 Total products to update: {len(all_updates)}")
-        self.log(f"📝 Products with sequence changes: {changes_count}")
-        
-        if self.verbose and all_updates:
-            self.log("📋 Preview of top priority products:")
-            for update in all_updates[:10]:  # Show first 10
-                change_indicator = "🔄" if update['is_change'] else "✓"
-                status = ""
-                if update['active'] and update['published']:
-                    status = "🟢"  # Active + Published
-                elif update['active']:
-                    status = "🟡"  # Active only
-                elif update['published']:
-                    status = "🔵"  # Published only
-                else:
-                    status = "⚪"  # Inactive
-                
-                stock_flag = "" if update['in_stock'] else " [sin stock]"
-                self.log(f"   {change_indicator} {status} {update['name']}{stock_flag}: {update['current_sequence']} → {update['new_sequence']} ({update['criteria_met']}/3 criteria)")
-            if len(all_updates) > 10:
-                self.log(f"   ... and {len(all_updates) - 10} more")
-            
-            self.log("   Legend: 🟢=Active+Published, 🟡=Active only, 🔵=Published only, ⚪=Inactive")
-        
-        return all_updates
-    
-    def apply_updates(self, updates):
-        """Apply sequence updates to Odoo avoiding conflicts"""
-        if not updates:
+    # ------------------------------------------------- hidden product clashes
+    def plan_hidden_moves(self, rows):
+        """Hidden products (archived, unpublished or not sellable) whose sequence
+        falls inside the visible block [0, last visible sequence] are moved after
+        the highest sequence in the database, keeping their relative order."""
+        if not rows:
+            return []
+        block_end = rows[-1]['new_sequence']
+        clash_ids = sorted(self.search_ids('product.template', HIDDEN_DOMAIN + [
+            ('website_sequence', '<=', block_end)]))
+        if not clash_ids:
+            self.log(f"✅ No hidden product uses a sequence between 0 and {block_end}")
+            return []
+        hidden = []
+        for i in range(0, len(clash_ids), READ_BATCH):
+            hidden.extend(self.call('product.template', 'read', [clash_ids[i:i + READ_BATCH]],
+                                    {'fields': ['name', 'website_sequence'], 'context': ALL_CONTEXT}))
+        hidden.sort(key=lambda p: (p.get('website_sequence') or 0, p['id']))
+        top = self.call('product.template', 'search_read', [[]],
+                        {'fields': ['website_sequence'], 'order': 'website_sequence desc',
+                         'limit': 1, 'context': ALL_CONTEXT})
+        base = max(block_end, (top[0]['website_sequence'] or 0) if top else 0)
+        moves = []
+        for i, p in enumerate(hidden, 1):
+            moves.append({'id': p['id'], 'name': p['name'],
+                          'current_sequence': p.get('website_sequence') or 0,
+                          'new_sequence': base + i * SEQUENCE_STEP, 'is_change': True})
+        self.log(f"🙈 {len(moves)} hidden products use sequences inside the visible block "
+                 f"(0–{block_end}); they will be moved to {moves[0]['new_sequence']}–{moves[-1]['new_sequence']} first")
+        return moves
+
+    # -------------------------------------------------------------- writing
+    def _write_one(self, row):
+        for attempt in range(1, WRITE_RETRIES + 1):
+            try:
+                self.call('product.template', 'write',
+                          [[row['id']], {'website_sequence': row['new_sequence']}],
+                          {'context': ALL_CONTEXT})
+                return True
+            except (xmlrpc.client.ProtocolError, ConnectionError, OSError) as e:
+                if attempt == WRITE_RETRIES:
+                    self.log(f"   ❌ {row['name'][:50]}: {e}", "ERROR")
+                    return False
+                time.sleep(2 * attempt)
+            except xmlrpc.client.Fault as e:
+                self.log(f"   ❌ {row['name'][:50]}: {e.faultString[:120]}", "ERROR")
+                return False
+
+    def apply_updates(self, rows, hidden_moves):
+        todo = [r for r in rows if r['is_change']]  # already in ranking order
+        if not todo and not hidden_moves:
             self.log("ℹ️ No updates needed")
             return True
-        
         if self.dry_run:
-            self.log(f"🔍 DRY RUN: Would update {len(updates)} products")
+            self.log(f"🔍 DRY RUN: would move {len(hidden_moves)} hidden products, "
+                     f"then update {len(todo)} visible products")
             return True
-        
-        self.log(f"🔄 Applying {len(updates)} sequence updates...")
-        
-        # Strategy: Use a two-phase update to avoid conflicts
-        # Phase 1: Move all products to temporary high sequences
-        # Phase 2: Set final sequences
-        
-        successful_updates = 0
-        failed_updates = 0
-        
-        # Find the highest current sequence to use as temporary base
-        max_sequence = max([u['current_sequence'] for u in updates] + [u['new_sequence'] for u in updates])
-        temp_base = max_sequence + 10000  # Start temporary sequences well above current max
-        
-        self.log(f"🔄 Phase 1: Moving products to temporary sequences (starting at {temp_base})")
-        
-        # Phase 1: Move all products that need updating to temporary sequences
-        for i, update in enumerate(updates):
-            temp_sequence = temp_base + i
-            try:
-                self.models.execute_kw(
-                    self.db, self.uid, self.api_key,
-                    'product.template', 'write',
-                    [update['id'], {'website_sequence': temp_sequence}]
-                )
-                update['temp_sequence'] = temp_sequence
-                
-                if self.verbose:
-                    self.log(f"   🔄 {update['name']}: {update['current_sequence']} → temp {temp_sequence}")
-                    
-            except Exception as e:
-                failed_updates += 1
-                self.log(f"   ❌ Phase 1 failed for {update['name']}: {e}", "ERROR")
-                continue
-        
-        self.log(f"🔄 Phase 2: Setting final optimized sequences")
-        
-        # Phase 2: Set final sequences (now no conflicts possible)
-        for update in updates:
-            if 'temp_sequence' not in update:
-                continue  # Skip if Phase 1 failed for this product
-                
-            try:
-                self.models.execute_kw(
-                    self.db, self.uid, self.api_key,
-                    'product.template', 'write',
-                    [update['id'], {'website_sequence': update['new_sequence']}]
-                )
-                successful_updates += 1
-                
-                if self.verbose:
-                    self.log(f"   ✅ {update['name']}: temp {update['temp_sequence']} → final {update['new_sequence']}")
-                    
-            except Exception as e:
-                failed_updates += 1
-                self.log(f"   ❌ Phase 2 failed for {update['name']}: {e}", "ERROR")
 
-        self.log(f"📊 Update results: {successful_updates} successful, {failed_updates} failed")
-        return failed_updates == 0
-    
-    def save_optimization_report(self, updates):
-        """Save detailed optimization report to JSON file"""
-        report = {
-            'timestamp': datetime.now().isoformat(),
-            'total_products_analyzed': len(updates) if updates else 0,
-            'dry_run': self.dry_run,
-            'updates': updates or [],
-            'log': self.optimization_log
-        }
-        
+        # 1) Free the visible block first: hidden products out of the way
+        if hidden_moves:
+            self.log(f"🔄 Moving {len(hidden_moves)} hidden products out of the visible block...")
+            if not self._write_many(hidden_moves):
+                self.log("❌ Some hidden products could not be moved; visible products were "
+                         "NOT written to avoid shared sequences. Fix the errors and run again.", "ERROR")
+                return False
+        if not todo:
+            return True
+        # 2) Visible products, best first
+        self.log(f"🔄 Writing {len(todo)} sequences with {self.workers} workers (best products first)...")
+        return self._write_many(todo)
+
+    def _write_many(self, todo):
+        ok = failed = 0
+        start = time.time()
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            futures = [pool.submit(self._write_one, r) for r in todo]
+            for n, fut in enumerate(as_completed(futures), 1):
+                if fut.result():
+                    ok += 1
+                else:
+                    failed += 1
+                if n % 1000 == 0:
+                    rate = n / max(1, time.time() - start)
+                    self.log(f"   … {n}/{len(todo)} ({rate:.1f}/s, "
+                             f"~{(len(todo) - n) / max(rate, 0.1) / 60:.0f} min left)")
+        self.log(f"📊 Update results: {ok} successful, {failed} failed")
+        return failed == 0
+
+    def save_report(self, rows, hidden_moves):
         report_file = f"website_sequence_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        
         try:
             with open(report_file, 'w', encoding='utf-8') as f:
-                json.dump(report, f, indent=2, ensure_ascii=False)
-            self.log(f"📄 Optimization report saved: {report_file}")
+                json.dump({'timestamp': datetime.now().isoformat(), 'dry_run': self.dry_run,
+                           'sales_days': self.sales_days, 'sales_metric': self.sales_metric,
+                           'products': rows, 'hidden_moves': hidden_moves,
+                           'log': self.optimization_log},
+                          f, indent=2, ensure_ascii=False)
+            self.log(f"📄 Report saved: {report_file}")
         except Exception as e:
             self.log(f"⚠️ Could not save report: {e}", "WARNING")
-    
-    def run_optimization(self):
-        """Main optimization workflow"""
-        self.log("🚀 Starting website sequence optimization...")
-        
-        try:
-            # Connect to Odoo
-            if not self.connect():
-                return False
-            
-            # Fetch products
-            products = self.fetch_all_products()
-            if not products:
-                self.log("ℹ️ No products found or error fetching products")
-                return False
-            
-            # Fetch stock levels
-            self.stocked_template_ids = self.fetch_stocked_template_ids()
 
-            # Calculate optimized sequences
-            updates = self.optimize_sequences(products)
-            
-            # Apply updates
-            success = self.apply_updates(updates)
-            
-            # Save report
-            self.save_optimization_report(updates)
-            
-            if self.dry_run:
-                self.log("🔍 DRY RUN completed - no changes made")
-            else:
-                self.log("🎉 Website sequence optimization completed")
-            
+    # ------------------------------------------------------------------ main
+    def run(self):
+        self.log("🚀 Starting website sequence optimization (v2)...")
+        try:
+            self.connect()
+            products = self.fetch_visible_products()
+            if not products:
+                self.log("ℹ️ No published products found")
+                return False
+            has_categ, has_image, has_desc = self.fetch_readiness_sets()
+            stocked = self.fetch_stocked_template_ids()
+            sales = self.fetch_sales()
+            rows = self.rank(products, stocked, has_categ, has_image, has_desc, sales)
+            hidden_moves = self.plan_hidden_moves(rows)
+            success = self.apply_updates(rows, hidden_moves)
+            self.save_report(rows, hidden_moves)
+            self.log("🔍 DRY RUN completed - no changes made" if self.dry_run
+                     else "🎉 Website sequence optimization completed")
             return success
-            
         except Exception as e:
             self.log(f"❌ Optimization failed: {e}", "ERROR")
             return False
 
+
 def parse_arguments():
-    """Parse command line arguments"""
     parser = argparse.ArgumentParser(
-        description='Optimize Odoo product website sequences based on eCommerce readiness',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python website_sequence_optimizer.py                # Run optimization
-  python website_sequence_optimizer.py --dry-run      # Preview changes only
-  python website_sequence_optimizer.py --verbose      # Detailed logging
-        """
-    )
-    
-    parser.add_argument(
-        '--dry-run',
-        action='store_true',
-        help='Preview changes without applying them'
-    )
-    
-    parser.add_argument(
-        '--verbose', '-v',
-        action='store_true',
-        help='Enable verbose logging'
-    )
-    
+        description='Optimize Odoo product website sequences ("Destacado" order)',
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--dry-run', action='store_true', help='Preview changes without applying them')
+    parser.add_argument('--verbose', '-v', action='store_true', help='Show the top 20 products')
+    parser.add_argument('--workers', type=int, default=DEFAULT_WORKERS,
+                        help=f'Parallel write workers (default {DEFAULT_WORKERS})')
+    parser.add_argument('--sales-days', type=int, default=DEFAULT_SALES_DAYS,
+                        help=f'Sales window in days (default {DEFAULT_SALES_DAYS})')
+    parser.add_argument('--sales-metric', choices=['revenue', 'units'], default='revenue',
+                        help='Rank sales by revenue (default) or by units sold')
+    parser.add_argument('--preview-category', type=int,
+                        help='Show the top 20 published products of one eCommerce category '
+                             '(e.g. 277 = Pianos digitales)')
     return parser.parse_args()
 
+
 def main():
-    """Main function"""
     args = parse_arguments()
-    
-    print("🎯 Odoo Website Sequence Optimizer")
+    print("🎯 Odoo Website Sequence Optimizer v2")
     print("=" * 50)
-    
     if args.dry_run:
         print("🔍 DRY RUN MODE - No changes will be made")
-    
-    # Verify environment variables
-    missing_vars = []
-    for var in ['ODOO_URL', 'ODOO_DB', 'ODOO_USER', 'ODOO_API_KEY']:
-        if not os.getenv(var):
-            missing_vars.append(var)
-    
-    if missing_vars:
-        print("❌ Missing environment variables:")
-        for var in missing_vars:
-            print(f"  - {var}")
-        print("\n💡 Check your .env file configuration")
+    optimizer = WebsiteSequenceOptimizer(dry_run=args.dry_run, verbose=args.verbose,
+                                         workers=args.workers, sales_days=args.sales_days,
+                                         sales_metric=args.sales_metric,
+                                         preview_category=args.preview_category)
+    if not optimizer.run():
         sys.exit(1)
-    
-    # Run optimization
-    optimizer = WebsiteSequenceOptimizer(dry_run=args.dry_run, verbose=args.verbose)
-    success = optimizer.run_optimization()
-    
-    if not success:
-        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

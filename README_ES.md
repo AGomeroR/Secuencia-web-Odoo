@@ -32,7 +32,7 @@ Esta utilidad Python analiza todos los productos en tu instancia de Odoo y asign
 - ✅ **Rendimiento de Ventas**: Facturación o unidades vendidas en los últimos N días, de pedidos confirmados (`sale.report`)
 - ✅ **Modo de Prueba con vista previa por categoría**: Mira el top 20 de cualquier categoría antes de escribir nada
 - ✅ **Actualización en una sola pasada y solo de cambios**: Cada producto se escribe una vez, solo si cambia de posición, empezando por los mejores
-- ✅ **Escrituras en paralelo**: Varios workers con reintentos automáticos ante errores de red
+- ✅ **Escrituras rápidas por bloques**: ~1000 productos por llamada (unos 50 productos/s en vez de ~4/s), con reintentos automáticos
 - ✅ **Lecturas ligeras**: Imágenes y descripciones se comprueban con dominios de búsqueda, nunca se descargan
 - ✅ **Registro Completo**: Logging detallado en archivo y reportes JSON con marca de tiempo
 
@@ -200,7 +200,9 @@ Esto te permite ver exactamente qué cambios se harán antes de aplicarlos.
 | `--verbose` | `-v` | Mostrar el top 20 del ranking |
 | `--sales-metric revenue\|units` | - | Ordenar ventas por facturación (por defecto) o por unidades vendidas |
 | `--sales-days N` | - | Ventana de ventas en días (por defecto 365) |
-| `--workers N` | - | Workers de escritura en paralelo (por defecto 4) |
+| `--workers N` | - | Llamadas en paralelo (por defecto 2) |
+| `--batch-size N` | - | Productos por llamada de escritura / ejecución de la acción de servidor (por defecto 1000) |
+| `--no-server-action` | - | Escribir los productos visibles uno a uno en vez de con una acción de servidor temporal (lento) |
 | `--preview-category ID` | - | Mostrar el top 20 de productos publicados de una categoría eCommerce (p. ej. `277` = Pianos digitales) |
 
 ### Flujo de Trabajo Recomendado
@@ -270,7 +272,14 @@ Con `--sales-metric units` las cuerdas irían primero.
 
 ### Productos Ocultos y Secuencias Compartidas
 
-Los productos archivados, despublicados o no vendibles no se reordenan, pero nunca deben compartir número con un producto visible. Si 4.000 productos visibles ocupan las secuencias 10–40.000 y un producto archivado tiene la secuencia 625, se mueve **antes** de escribir ningún producto visible: todos los productos ocultos dentro del rango visible pasan detrás de la secuencia más alta de la base de datos, manteniendo su orden relativo. Los ocultos que ya están fuera del rango no se tocan. Si alguno de estos movimientos falla, en esa ejecución no se escriben los productos visibles.
+Los productos archivados, despublicados o no vendibles no se reordenan, pero nunca deben compartir número con un producto visible. Si 4.000 productos visibles ocupan las secuencias 10–40.000 y un producto archivado tiene la secuencia 625, se mueve **antes** de escribir ningún producto visible: todos los productos ocultos dentro del rango visible pasan detrás de la secuencia más alta de la base de datos, en bloques de `--batch-size` que comparten un número por bloque (nunca se muestran, así que no necesitan número propio; los bloques mantienen el orden aproximado). Los ocultos que ya están fuera del rango no se tocan. Si alguno de estos movimientos falla, en esa ejecución no se escriben los productos visibles.
+
+### ¿Por qué escrituras por bloques?
+
+Cada llamada XML-RPC comprueba la API key, y Odoo hace esa comprobación lenta a propósito (alrededor de un segundo por llamada). La escritura en sí tarda solo ~20–50 ms. Con una llamada por producto el script va a ~4 productos/s.
+
+- **Productos ocultos**: comparten un número por bloque, así que cada bloque es un único `write()`.
+- **Productos visibles**: cada uno necesita su propio número. El script crea una pequeña acción de servidor, **Website Sequence Optimizer (script)**, la ejecuta una vez por bloque de `--batch-size` productos con los nuevos números en su contexto y la borra al terminar. Requiere un usuario que pueda crear acciones de servidor (Ajustes / Administración). Si no se puede crear, el script escribe producto a producto.
 
 ### ¿Por qué una sola pasada?
 

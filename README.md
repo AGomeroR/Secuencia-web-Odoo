@@ -32,7 +32,7 @@ This Python utility analyzes all products in your Odoo instance and intelligentl
 - ✅ **Sales Performance**: Revenue or units sold over the last N days, from confirmed orders (`sale.report`)
 - ✅ **Dry-Run Mode with category preview**: See the top 20 of any category before writing anything
 - ✅ **Single-pass, changed-only updates**: Each product is written once, only if its position changes, best products first
-- ✅ **Parallel writes**: Several workers with automatic retries on network errors
+- ✅ **Fast batched writes**: ~1000 products per call (about 50 products/s instead of ~4/s), with automatic retries
 - ✅ **Lightweight reads**: Images and descriptions are checked with search domains, never downloaded
 - ✅ **Comprehensive Logging**: Detailed file logging and timestamped JSON reports
 
@@ -200,7 +200,9 @@ This allows you to see exactly what changes will be made before applying them.
 | `--verbose` | `-v` | Show the top 20 products of the ranking |
 | `--sales-metric revenue\|units` | - | Rank sales by revenue (default) or by units sold |
 | `--sales-days N` | - | Sales window in days (default 365) |
-| `--workers N` | - | Parallel write workers (default 4) |
+| `--workers N` | - | Parallel calls (default 2) |
+| `--batch-size N` | - | Products per write call / server action run (default 1000) |
+| `--no-server-action` | - | Write visible products one by one instead of through a temporary server action (slow) |
 | `--preview-category ID` | - | Show the top 20 published products of one eCommerce category (e.g. `277` = Pianos digitales) |
 
 ### Recommended Workflow
@@ -270,7 +272,14 @@ With `--sales-metric units` the strings would come first.
 
 ### Hidden Products and Shared Sequences
 
-Archived, unpublished or non-sellable products are not reordered, but they must never share a number with a visible product. If 4,000 visible products occupy sequences 10–40,000 and an archived product has sequence 625, it is moved **before** any visible product is written: every hidden product inside the visible range is moved after the highest sequence in the database, keeping its relative order. Hidden products already outside the range are not touched. If any of these moves fails, visible products are not written in that run.
+Archived, unpublished or non-sellable products are not reordered, but they must never share a number with a visible product. If 4,000 visible products occupy sequences 10–40,000 and an archived product has sequence 625, it is moved **before** any visible product is written: every hidden product inside the visible range is moved after the highest sequence in the database, in blocks of `--batch-size` that share one number per block (they are never shown, so they don't need their own number; blocks keep the rough original order). Hidden products already outside the range are not touched. If any of these moves fails, visible products are not written in that run.
+
+### Why Batched Writes?
+
+Every XML-RPC call checks the API key, and Odoo makes that check deliberately slow (around one second per call). The write itself takes only ~20–50 ms. One call per product therefore runs at ~4 products/s.
+
+- **Hidden products** share one number per block, so each block is a single `write()`.
+- **Visible products** each need their own number. The script creates a small server action, **Website Sequence Optimizer (script)**, runs it once per block of `--batch-size` products with the new numbers in its context, and deletes it at the end. This needs a user allowed to create server actions (Settings / Administration). If it can't be created, the script falls back to one write per product.
 
 ### Why Single-Pass Updates?
 

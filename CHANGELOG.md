@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Only products visible in the shop (active, sellable, published) are ranked (~22k instead of ~60k products)
 - Hidden products (archived, unpublished, not sellable) whose sequence falls inside the visible range are moved after the highest sequence first, so no visible product shares its number with a hidden one; hidden products outside the range are untouched
 - Single write per product, only when the sequence changes, in ranking order (best products first) — no more two-phase move to temporary sequences that scrambled the shop during the whole run
-- Parallel writes (`--workers`, default 4) with retries on network errors
+- Batched writes: hidden products move in blocks sharing one number (one `write()` per block); visible products are written through a temporary server action run once per block of `--batch-size` (default 1000) — about 50 products/s instead of ~4/s, since each XML-RPC call pays the slow API-key check. `--no-server-action` falls back to one write per product; `--workers` (default 2) runs blocks in parallel; retries on network errors
 - Images and descriptions are checked with search domains instead of downloading every `image_1920`
 - Description check covers both `website_description` and `description_ecommerce` (Odoo 17+)
 - Sales from `sale.report` over the last 365 days (`--sales-days`), ranked by revenue (default) or units (`--sales-metric units`), then list price; falls back to `sales_count` if needed

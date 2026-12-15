@@ -9,8 +9,9 @@ Only products visible in the shop (active, sellable, published) are ranked.
 They get sequences 10, 20, 30 ... up to the end of the visible block.
 Before writing them, any hidden product (archived, unpublished or not
 sellable) whose sequence falls inside that block is moved after the highest
-sequence in the database, keeping its relative order, so no visible product
-ever shares its number with a hidden one.
+sequence in the database, so no visible product ever shares its number with a
+hidden one. Hidden products are moved in blocks of --batch-size that share one
+number per block (they are never shown, so they don't need their own number).
 
 Ranking of visible products (first criterion wins, the next ones break ties):
 1. Available to buy: positive stock in any internal location of any company
@@ -26,7 +27,15 @@ Ranking of visible products (first criterion wins, the next ones break ties):
    default to the cheapest items.
 
 Writes happen once per product, only when the sequence changes, in ranking
-order (best products are fixed first), using a few parallel workers.
+order (best products are fixed first).
+
+Speed: every XML-RPC call checks the API key, which Odoo makes deliberately
+slow (~1 s). So the script sends few, large calls:
+- Hidden products: one write() per block of --batch-size products.
+- Visible products: a small server action ("Website Sequence Optimizer
+  (script)") is created, run once per block of --batch-size products with the
+  new sequences in its context, and deleted at the end. Use --no-server-action
+  to fall back to one write() per product.
 
 Usage:
     python website_sequence_optimizer.py --dry-run          # Preview only
@@ -59,8 +68,15 @@ LOG_FILE = "website_sequence_optimization.log"
 READ_BATCH = 2000          # ids/records per read call (no images are downloaded)
 SEQUENCE_STEP = 10         # gaps let you insert a product by hand between two others
 DEFAULT_SALES_DAYS = 365
-DEFAULT_WORKERS = 4
+DEFAULT_WORKERS = 2        # parallel calls (blocks with the server action, products without)
+DEFAULT_BATCH = 1000       # products per write call / server action run
 WRITE_RETRIES = 3
+SERVER_ACTION_NAME = 'Website Sequence Optimizer (script)'
+SERVER_ACTION_CODE = """data = env.context.get('website_sequence_map') or {}
+records = env['product.template'].with_context(active_test=False).browse([int(k) for k in data])
+records.mapped(lambda r: r.write({'website_sequence': data[str(r.id)]}))
+action = {'written': len(records)}
+"""
 ALL_CONTEXT = {'active_test': False}   # include archived products in searches
 
 # Products the shop can show
@@ -70,8 +86,12 @@ HIDDEN_DOMAIN = ['|', '|', ('active', '=', False), ('sale_ok', '=', False), ('is
 
 class WebsiteSequenceOptimizer:
     def __init__(self, dry_run=False, verbose=False, workers=DEFAULT_WORKERS,
-                 sales_days=DEFAULT_SALES_DAYS, sales_metric='revenue', preview_category=None):
+                 sales_days=DEFAULT_SALES_DAYS, sales_metric='revenue', preview_category=None,
+                 batch_size=DEFAULT_BATCH, use_server_action=True):
         self.dry_run = dry_run
+        self.batch_size = max(1, batch_size)
+        self.use_server_action = use_server_action
+        self.server_action_id = None
         self.verbose = verbose
         self.workers = max(1, workers)
         self.sales_days = sales_days
@@ -273,30 +293,112 @@ class WebsiteSequenceOptimizer:
                          'limit': 1, 'context': ALL_CONTEXT})
         base = max(block_end, (top[0]['website_sequence'] or 0) if top else 0)
         moves = []
-        for i, p in enumerate(hidden, 1):
+        for i, p in enumerate(hidden):
+            # one shared number per block keeps the rough order and allows one write() per block
             moves.append({'id': p['id'], 'name': p['name'],
                           'current_sequence': p.get('website_sequence') or 0,
-                          'new_sequence': base + i * SEQUENCE_STEP, 'is_change': True})
+                          'new_sequence': base + (i // self.batch_size + 1) * SEQUENCE_STEP,
+                          'is_change': True})
         self.log(f"🙈 {len(moves)} hidden products use sequences inside the visible block "
                  f"(0–{block_end}); they will be moved to {moves[0]['new_sequence']}–{moves[-1]['new_sequence']} first")
         return moves
 
     # -------------------------------------------------------------- writing
-    def _write_one(self, row):
+    def _retry(self, label, fn):
         for attempt in range(1, WRITE_RETRIES + 1):
             try:
-                self.call('product.template', 'write',
-                          [[row['id']], {'website_sequence': row['new_sequence']}],
-                          {'context': ALL_CONTEXT})
+                fn()
                 return True
             except (xmlrpc.client.ProtocolError, ConnectionError, OSError) as e:
                 if attempt == WRITE_RETRIES:
-                    self.log(f"   ❌ {row['name'][:50]}: {e}", "ERROR")
+                    self.log(f"   ❌ {label}: {e}", "ERROR")
                     return False
                 time.sleep(2 * attempt)
             except xmlrpc.client.Fault as e:
-                self.log(f"   ❌ {row['name'][:50]}: {e.faultString[:120]}", "ERROR")
+                self.log(f"   ❌ {label}: {e.faultString[:200]}", "ERROR")
                 return False
+
+    def _chunks(self, rows):
+        return [rows[i:i + self.batch_size] for i in range(0, len(rows), self.batch_size)]
+
+    def _run_parallel(self, jobs, label):
+        """jobs: list of (count, callable). Logs progress in products."""
+        total = sum(n for n, _ in jobs)
+        done = ok = failed = 0
+        start = time.time()
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            futures = {pool.submit(fn): n for n, fn in jobs}
+            for fut in as_completed(futures):
+                n = futures[fut]
+                done += n
+                if fut.result():
+                    ok += n
+                else:
+                    failed += n
+                rate = done / max(1e-6, time.time() - start)
+                self.log(f"   … {label}: {done}/{total} ({rate:.0f}/s, "
+                         f"~{(total - done) / max(rate, 0.1) / 60:.1f} min left)")
+        self.log(f"📊 {label}: {ok} successful, {failed} failed")
+        return failed == 0
+
+    def write_hidden(self, moves):
+        """Hidden moves share one value per block: one write() per block."""
+        by_value = {}
+        for m in moves:
+            by_value.setdefault(m['new_sequence'], []).append(m['id'])
+        jobs = []
+        for value, ids in sorted(by_value.items()):
+            jobs.append((len(ids), lambda ids=ids, value=value: self._retry(
+                f"block → {value}", lambda: self.call('product.template', 'write',
+                                                      [ids, {'website_sequence': value}],
+                                                      {'context': ALL_CONTEXT}))))
+        return self._run_parallel(jobs, "hidden")
+
+    def _ensure_server_action(self):
+        model_id = self.call('ir.model', 'search', [[('model', '=', 'product.template')]])[0]
+        vals = {'name': SERVER_ACTION_NAME, 'model_id': model_id, 'state': 'code',
+                'code': SERVER_ACTION_CODE}
+        existing = self.call('ir.actions.server', 'search', [[('name', '=', SERVER_ACTION_NAME)]])
+        if existing:
+            self.call('ir.actions.server', 'write', [existing[:1], vals])
+            self.server_action_id = existing[0]
+        else:
+            self.server_action_id = self.call('ir.actions.server', 'create', [vals])
+
+    def _remove_server_action(self):
+        if self.server_action_id:
+            try:
+                self.call('ir.actions.server', 'unlink', [[self.server_action_id]])
+            except Exception as e:
+                self.log(f"⚠️ Could not delete server action '{SERVER_ACTION_NAME}': {e}", "WARNING")
+            self.server_action_id = None
+
+    def write_visible(self, todo):
+        if self.use_server_action:
+            try:
+                self._ensure_server_action()
+            except xmlrpc.client.Fault as e:
+                self.log(f"⚠️ Could not create the server action ({e.faultString[:120]}); "
+                         f"falling back to one write per product", "WARNING")
+        if self.server_action_id:
+            jobs = []
+            for chunk in self._chunks(todo):
+                seq_map = {str(r['id']): r['new_sequence'] for r in chunk}
+                jobs.append((len(chunk), lambda seq_map=seq_map, first=chunk[0]['new_sequence']: self._retry(
+                    f"block from {first}", lambda: self.call(
+                        'ir.actions.server', 'run', [[self.server_action_id]],
+                        {'context': {'website_sequence_map': seq_map}}))))
+            try:
+                return self._run_parallel(jobs, "visible")
+            finally:
+                self._remove_server_action()
+        jobs = [(1, lambda r=r: self._write_one(r)) for r in todo]
+        return self._run_parallel(jobs, "visible")
+
+    def _write_one(self, row):
+        return self._retry(row['name'][:50], lambda: self.call(
+            'product.template', 'write', [[row['id']], {'website_sequence': row['new_sequence']}],
+            {'context': ALL_CONTEXT}))
 
     def apply_updates(self, rows, hidden_moves):
         todo = [r for r in rows if r['is_change']]  # already in ranking order
@@ -311,32 +413,16 @@ class WebsiteSequenceOptimizer:
         # 1) Free the visible block first: hidden products out of the way
         if hidden_moves:
             self.log(f"🔄 Moving {len(hidden_moves)} hidden products out of the visible block...")
-            if not self._write_many(hidden_moves):
+            if not self.write_hidden(hidden_moves):
                 self.log("❌ Some hidden products could not be moved; visible products were "
                          "NOT written to avoid shared sequences. Fix the errors and run again.", "ERROR")
                 return False
         if not todo:
             return True
         # 2) Visible products, best first
-        self.log(f"🔄 Writing {len(todo)} sequences with {self.workers} workers (best products first)...")
-        return self._write_many(todo)
-
-    def _write_many(self, todo):
-        ok = failed = 0
-        start = time.time()
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            futures = [pool.submit(self._write_one, r) for r in todo]
-            for n, fut in enumerate(as_completed(futures), 1):
-                if fut.result():
-                    ok += 1
-                else:
-                    failed += 1
-                if n % 1000 == 0:
-                    rate = n / max(1, time.time() - start)
-                    self.log(f"   … {n}/{len(todo)} ({rate:.1f}/s, "
-                             f"~{(len(todo) - n) / max(rate, 0.1) / 60:.0f} min left)")
-        self.log(f"📊 Update results: {ok} successful, {failed} failed")
-        return failed == 0
+        self.log(f"🔄 Writing {len(todo)} visible products (best first, blocks of {self.batch_size}, "
+                 f"{self.workers} in parallel)...")
+        return self.write_visible(todo)
 
     def save_report(self, rows, hidden_moves):
         report_file = f"website_sequence_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
@@ -382,7 +468,11 @@ def parse_arguments():
     parser.add_argument('--dry-run', action='store_true', help='Preview changes without applying them')
     parser.add_argument('--verbose', '-v', action='store_true', help='Show the top 20 products')
     parser.add_argument('--workers', type=int, default=DEFAULT_WORKERS,
-                        help=f'Parallel write workers (default {DEFAULT_WORKERS})')
+                        help=f'Parallel calls (default {DEFAULT_WORKERS})')
+    parser.add_argument('--batch-size', type=int, default=DEFAULT_BATCH,
+                        help=f'Products per write call / server action run (default {DEFAULT_BATCH})')
+    parser.add_argument('--no-server-action', action='store_true',
+                        help='Write visible products one by one instead of through a temporary server action')
     parser.add_argument('--sales-days', type=int, default=DEFAULT_SALES_DAYS,
                         help=f'Sales window in days (default {DEFAULT_SALES_DAYS})')
     parser.add_argument('--sales-metric', choices=['revenue', 'units'], default='revenue',
@@ -402,7 +492,9 @@ def main():
     optimizer = WebsiteSequenceOptimizer(dry_run=args.dry_run, verbose=args.verbose,
                                          workers=args.workers, sales_days=args.sales_days,
                                          sales_metric=args.sales_metric,
-                                         preview_category=args.preview_category)
+                                         preview_category=args.preview_category,
+                                         batch_size=args.batch_size,
+                                         use_server_action=not args.no_server_action)
     if not optimizer.run():
         sys.exit(1)
 

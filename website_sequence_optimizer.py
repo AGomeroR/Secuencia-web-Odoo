@@ -6,6 +6,10 @@ Website Sequence Optimizer for Odoo
 Optimizes product website_sequence based on eCommerce readiness and sales performance
 
 Priority criteria (lower sequence = higher priority):
+0. Products with stock always rank above products without stock.
+   "In stock" = positive quantity in any internal location of any warehouse
+   (all companies, including the Dropshipping warehouse). Products that do
+   not track inventory (services, consumables) count as in stock.
 1. Products with public_categ_ids, image_1920, and website_description
 2. Within same priority level, sort by sales performance (descending)
 
@@ -34,6 +38,9 @@ ODOO_API_KEY = os.getenv('ODOO_API_KEY')
 
 # Configuration
 BATCH_SIZE = 50  # Number of products to update per batch
+# Bonus for products with stock. Larger than any other possible score, so every
+# product with stock ranks above every product without stock.
+IN_STOCK_BONUS = 1000000000
 LOG_FILE = "website_sequence_optimization.log"
 
 class WebsiteSequenceOptimizer:
@@ -48,6 +55,7 @@ class WebsiteSequenceOptimizer:
         self.models = None
         self.common = None
         self.optimization_log = []
+        self.stocked_template_ids = set()
         
     def log(self, message, level="INFO"):
         """Log message with timestamp"""
@@ -129,7 +137,7 @@ class WebsiteSequenceOptimizer:
             fields = [
                 'id', 'name', 'website_sequence', 'website_published', 'active',
                 'public_categ_ids', 'image_1920', 'website_description',
-                'sales_count', 'sale_ok'
+                'sales_count', 'sale_ok', 'is_storable'
             ]
             
             # First, count total products
@@ -199,6 +207,47 @@ class WebsiteSequenceOptimizer:
             self.log("💡 Try running again - this might be a temporary server issue")
             return []
     
+    def fetch_stocked_template_ids(self):
+        """Return the IDs of product templates with positive stock in any internal location.
+
+        Covers every warehouse of every company the user can access, including the
+        Dropshipping warehouse. A location with negative stock does not cancel out
+        positive stock elsewhere.
+        """
+        self.log("📦 Fetching stock levels from all internal locations...")
+
+        company_ids = self.models.execute_kw(
+            self.db, self.uid, self.api_key,
+            'res.users', 'read', [[self.uid]], {'fields': ['company_ids']}
+        )[0]['company_ids']
+        context = {'allowed_company_ids': company_ids}
+        domain = [('location_id.usage', '=', 'internal'), ('quantity', '>', 0)]
+
+        total = self.models.execute_kw(
+            self.db, self.uid, self.api_key,
+            'stock.quant', 'search_count', [domain], {'context': context}
+        )
+
+        stocked = set()
+        batch_size = 2000
+        for offset in range(0, total, batch_size):
+            quants = self.models.execute_kw(
+                self.db, self.uid, self.api_key,
+                'stock.quant', 'search_read', [domain],
+                {'fields': ['product_tmpl_id'], 'limit': batch_size,
+                 'offset': offset, 'order': 'id', 'context': context}
+            )
+            stocked.update(q['product_tmpl_id'][0] for q in quants if q.get('product_tmpl_id'))
+
+        self.log(f"✅ {len(stocked)} products have stock ({total} stock records, {len(company_ids)} companies)")
+        return stocked
+
+    def has_stock(self, product):
+        """Products that don't track inventory (services, consumables) are always available."""
+        if not product.get('is_storable'):
+            return True
+        return product['id'] in self.stocked_template_ids
+
     def calculate_priority_score(self, product):
         """Calculate priority score for a product (higher score = higher priority = lower sequence)"""
         score = 0
@@ -224,7 +273,11 @@ class WebsiteSequenceOptimizer:
             base_score = 0         # No base score
         
         score = base_score
-        
+
+        # Stock: every product with stock ranks above every product without stock
+        if self.has_stock(product):
+            score += IN_STOCK_BONUS
+
         # eCommerce readiness criteria (only for active/published products)
         if product.get('active') or product.get('website_published'):
             if product.get('public_categ_ids'):
@@ -268,6 +321,7 @@ class WebsiteSequenceOptimizer:
         all_updates = []
         priority_groups = {3: [], 2: [], 1: [], 0: []}
         status_groups = {'active_published': [], 'active_only': [], 'published_only': [], 'inactive': []}
+        in_stock_count = 0
         changes_count = 0
         
         for index, item in enumerate(product_scores, 1):
@@ -279,6 +333,9 @@ class WebsiteSequenceOptimizer:
             # Group by criteria met for reporting
             priority_groups[criteria_met].append(item)
             
+            if self.has_stock(product):
+                in_stock_count += 1
+
             # Group by status for reporting
             if product.get('active') and product.get('website_published'):
                 status_groups['active_published'].append(item)
@@ -303,11 +360,13 @@ class WebsiteSequenceOptimizer:
                 'score': item['score'],
                 'is_change': new_sequence != current_sequence,
                 'active': product.get('active'),
-                'published': product.get('website_published')
+                'published': product.get('website_published'),
+                'in_stock': self.has_stock(product)
             })
         
         # Log optimization results
         self.log(f"🎯 Optimization complete:")
+        self.log(f"   📦 Stock: {in_stock_count} with stock (ranked first), {len(product_scores) - in_stock_count} without stock")
         self.log(f"   📊 Priority by status:")
         self.log(f"      - {len(status_groups['active_published'])} Active + Published products (highest priority)")
         self.log(f"      - {len(status_groups['active_only'])} Active only products")
@@ -337,7 +396,8 @@ class WebsiteSequenceOptimizer:
                 else:
                     status = "⚪"  # Inactive
                 
-                self.log(f"   {change_indicator} {status} {update['name']}: {update['current_sequence']} → {update['new_sequence']} ({update['criteria_met']}/3 criteria)")
+                stock_flag = "" if update['in_stock'] else " [sin stock]"
+                self.log(f"   {change_indicator} {status} {update['name']}{stock_flag}: {update['current_sequence']} → {update['new_sequence']} ({update['criteria_met']}/3 criteria)")
             if len(all_updates) > 10:
                 self.log(f"   ... and {len(all_updates) - 10} more")
             
@@ -448,6 +508,9 @@ class WebsiteSequenceOptimizer:
                 self.log("ℹ️ No products found or error fetching products")
                 return False
             
+            # Fetch stock levels
+            self.stocked_template_ids = self.fetch_stocked_template_ids()
+
             # Calculate optimized sequences
             updates = self.optimize_sequences(products)
             

@@ -237,6 +237,10 @@ python website_sequence_optimizer.py --verbose
 
 The optimizer calculates a score for each product based on multiple criteria:
 
+#### Stock (applied first)
+
+Products with stock get +1,000,000,000 points, so **every product with stock ranks above every product without stock**. A product counts as in stock if any internal location, in any warehouse of any company (including the Dropshipping warehouse), holds a positive quantity. Negative stock in one location doesn't cancel out positive stock in another. Products that don't track inventory (services, consumables) count as in stock.
+
 #### Base Score (by Status)
 
 | Status | Base Score | Priority | Icon |

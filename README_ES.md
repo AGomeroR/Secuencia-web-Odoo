@@ -237,6 +237,10 @@ python website_sequence_optimizer.py --verbose
 
 El optimizador calcula una puntuación para cada producto basándose en múltiples criterios:
 
+#### Stock (se aplica primero)
+
+Los productos con stock reciben +1.000.000.000 puntos, así que **todo producto con stock aparece antes que cualquier producto sin stock**. Un producto tiene stock si alguna ubicación interna de cualquier almacén de cualquier empresa (incluido el almacén Dropshipping) tiene cantidad positiva. El stock negativo de una ubicación no anula el stock positivo de otra. Los productos que no controlan inventario (servicios, consumibles) cuentan como con stock.
+
 #### Puntuación Base (por Estado)
 
 | Estado | Puntuación Base | Prioridad | Icono |

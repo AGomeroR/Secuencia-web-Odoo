@@ -4,7 +4,7 @@ Optimiza automáticamente el orden de visualización de productos en tu tienda e
 
 Esta utilidad Python analiza todos los productos en tu instancia de Odoo y asigna inteligentemente valores de `website_sequence`, priorizando productos que están activos, publicados, tienen información completa de eCommerce (categorías, imágenes, descripciones) y demuestran un buen rendimiento de ventas.
 
-**Estado**: Listo para Producción | **Python**: 3.7+ | **Versión**: 1.0.0
+**Estado**: Listo para Producción | **Python**: 3.7+ | **Versión**: 2.0.0
 
 ---
 
@@ -25,14 +25,16 @@ Esta utilidad Python analiza todos los productos en tu instancia de Odoo y asign
 
 ## Características Principales
 
-- ✅ **Sistema de Priorización Inteligente en 4 Niveles**: Organiza productos por estado (Activo+Publicado, Solo Activo, Solo Publicado, Inactivo)
-- ✅ **Criterios de Preparación eCommerce**: Evalúa categorías públicas, imágenes de productos y descripciones del sitio web
-- ✅ **Desempate por Rendimiento de Ventas**: Usa datos de ventas reales para priorizar productos dentro del mismo nivel
-- ✅ **Modo de Prueba (Dry-Run)**: Previsualiza todos los cambios sin aplicarlos a tu instancia de Odoo
-- ✅ **Actualizaciones en Dos Fases**: Mecanismo seguro que evita conflictos de números de secuencia duplicados
+- ✅ **Stock primero**: Los productos disponibles para comprar siempre van por delante de los que no tienen stock
+- ✅ **Solo lo que muestra la tienda**: Ordena los productos activos, vendibles y publicados; los archivados y despublicados no se reordenan
+- ✅ **Sin secuencias compartidas**: Los productos ocultos que estén dentro del rango visible se mueven antes de escribir los visibles
+- ✅ **Criterios de Preparación eCommerce**: Categorías públicas, imágenes y descripción web (`website_description` o `description_ecommerce`)
+- ✅ **Rendimiento de Ventas**: Facturación o unidades vendidas en los últimos N días, de pedidos confirmados (`sale.report`)
+- ✅ **Modo de Prueba con vista previa por categoría**: Mira el top 20 de cualquier categoría antes de escribir nada
+- ✅ **Actualización en una sola pasada y solo de cambios**: Cada producto se escribe una vez, solo si cambia de posición, empezando por los mejores
+- ✅ **Escrituras en paralelo**: Varios workers con reintentos automáticos ante errores de red
+- ✅ **Lecturas ligeras**: Imágenes y descripciones se comprueban con dominios de búsqueda, nunca se descargan
 - ✅ **Registro Completo**: Logging detallado en archivo y reportes JSON con marca de tiempo
-- ✅ **Procesamiento por Lotes**: Maneja eficientemente bases de datos grandes con miles de productos
-- ✅ **Indicadores de Progreso**: Retroalimentación en tiempo real con emojis y estadísticas detalladas
 
 ---
 
@@ -195,7 +197,11 @@ Esto te permite ver exactamente qué cambios se harán antes de aplicarlos.
 | Opción | Forma Corta | Descripción |
 |--------|-------------|-------------|
 | `--dry-run` | - | Previsualizar cambios sin aplicarlos a Odoo |
-| `--verbose` | `-v` | Habilitar logging detallado con métricas de eCommerce |
+| `--verbose` | `-v` | Mostrar el top 20 del ranking |
+| `--sales-metric revenue\|units` | - | Ordenar ventas por facturación (por defecto) o por unidades vendidas |
+| `--sales-days N` | - | Ventana de ventas en días (por defecto 365) |
+| `--workers N` | - | Workers de escritura en paralelo (por defecto 4) |
+| `--preview-category ID` | - | Mostrar el top 20 de productos publicados de una categoría eCommerce (p. ej. `277` = Pianos digitales) |
 
 ### Flujo de Trabajo Recomendado
 
@@ -218,81 +224,57 @@ python website_sequence_optimizer.py --verbose
 ### Flujo de Procesamiento
 
 ```
-1. Conectar a Odoo con autenticación API Key
+1. Conectar a Odoo con API Key
    ↓
-2. Obtener TODOS los productos (activos e inactivos) con paginación
+2. Leer los productos visibles en la tienda (activos, vendibles y publicados), solo campos ligeros
    ↓
-3. Calcular puntuación de prioridad para cada producto
+3. Comprobar categorías, imágenes y descripciones con dominios de búsqueda
    ↓
-4. Ordenar productos por puntuación (mayor a menor)
+4. Leer stock (stock.quant) y ventas de los últimos N días (sale.report)
    ↓
-5. Asignar secuencias incrementales (1, 2, 3, ...)
+5. Ordenar productos según los criterios de ranking
    ↓
-6. Aplicar actualizaciones en dos fases para evitar conflictos
+6. Asignar secuencias de 10 en 10 (10, 20, 30, ...)
    ↓
-7. Generar reporte JSON y actualizar archivo de log
+7. Mover al final de la base de datos los productos ocultos (archivados,
+   despublicados o no vendibles) cuya secuencia cae dentro del rango visible
+   ↓
+8. Escribir solo los productos visibles cuya secuencia cambia, empezando por los mejores
+   ↓
+9. Generar reporte JSON y actualizar el log
 ```
 
-### Algoritmo de Puntuación de Prioridad
+### Criterios de Ranking
 
-El optimizador calcula una puntuación para cada producto basándose en múltiples criterios:
+Los productos visibles se ordenan por estos criterios en orden; cada uno solo desempata el anterior.
 
-#### Stock (se aplica primero)
+1. **Disponible para comprar.** Un producto está disponible si alguna ubicación interna, de cualquier almacén de cualquier empresa (incluido el almacén de Dropshipping), tiene cantidad positiva; si no controla inventario (servicios, consumibles); o si permite pedir sin stock. El stock negativo en una ubicación no anula el positivo en otra. **Todo producto disponible va por delante de todo producto sin stock.**
+2. **Preparación eCommerce**: criterios cumplidos de 3 — categoría pública, imagen, descripción web.
+3. **Ventas**, pedidos confirmados de los últimos `--sales-days` días:
+   - `--sales-metric revenue` (por defecto): facturación (sin impuestos), luego unidades
+   - `--sales-metric units`: unidades, luego facturación
+4. **Precio de venta**, de mayor a menor, para que los productos sin historial de ventas no queden ordenados empezando por los más baratos.
 
-Los productos con stock reciben +1.000.000.000 puntos, así que **todo producto con stock aparece antes que cualquier producto sin stock**. Un producto tiene stock si alguna ubicación interna de cualquier almacén de cualquier empresa (incluido el almacén Dropshipping) tiene cantidad positiva. El stock negativo de una ubicación no anula el stock positivo de otra. Los productos que no controlan inventario (servicios, consumibles) cuentan como con stock.
+Si `sale.report` no se puede agrupar, el script usa el campo `sales_count`.
 
-#### Puntuación Base (por Estado)
-
-| Estado | Puntuación Base | Prioridad | Icono |
-|--------|----------------|-----------|-------|
-| **Activo + Publicado** | 10,000,000 | Máxima (1º) | 🟢 |
-| **Solo Activo** | 1,000,000 | 2º | 🟡 |
-| **Solo Publicado** | 100,000 | 3º | 🔵 |
-| **Inactivo + No Publicado** | 0 | Mínima (4º) | ⚪ |
-
-#### Bonificaciones de Preparación eCommerce
-
-Para productos activos o publicados, se agregan puntos adicionales:
-
-- ✅ **Tiene categorías públicas** (`public_categ_ids`): **+100,000 puntos**
-- ✅ **Tiene imagen** (`image_1920`): **+10,000 puntos**
-- ✅ **Tiene descripción web** (`website_description`): **+1,000 puntos**
-
-#### Desempate por Rendimiento de Ventas
-
-Para productos activos, se agrega el contador de ventas directamente:
-
-- 📊 **Ventas**: **+1 punto por unidad vendida**
-- Usa el campo `sales_count` para desempatar dentro del mismo nivel de prioridad
-
-### Ejemplo de Cálculo
+### Ejemplo
 
 ```
-Producto A: Activo + Publicado + Categorías + Imagen + Descripción + 50 ventas
-Puntuación = 10,000,000 + 100,000 + 10,000 + 1,000 + 50 = 10,111,050
-→ website_sequence = 1 (primera posición)
-
-Producto B: Activo + Publicado + Categorías + Imagen + 20 ventas
-Puntuación = 10,000,000 + 100,000 + 10,000 + 20 = 10,110,020
-→ website_sequence = 2 (segunda posición)
-
-Producto C: Solo Activo + Categorías + 100 ventas
-Puntuación = 1,000,000 + 100,000 + 100 = 1,100,100
-→ website_sequence = 3 (tercera posición)
-
-Producto D: Inactivo + No publicado
-Puntuación = 0
-→ website_sequence = [último] (menor prioridad)
+Roland RP-107        disponible · 3/3 · 14.355 € · 22 uds  → 10
+Carrillón Ángel      disponible · 3/3 ·  1.145 € · 49 uds  → 20
+Cuerdas Juglar JP-40 disponible · 3/3 ·  1.004 € · 222 uds → 30
+Roland FP-10         sin stock  · 3/3 ·  3.087 € · 11 uds  → detrás de todos los disponibles
 ```
 
-### ¿Por qué Actualizaciones en Dos Fases?
+Con `--sales-metric units` las cuerdas irían primero.
 
-Para evitar conflictos de secuencias duplicadas durante la actualización masiva:
+### Productos Ocultos y Secuencias Compartidas
 
-- **Fase 1**: Mueve todos los productos a secuencias temporales altas (ej: 50000+)
-- **Fase 2**: Establece las secuencias finales optimizadas (1, 2, 3, ...)
+Los productos archivados, despublicados o no vendibles no se reordenan, pero nunca deben compartir número con un producto visible. Si 4.000 productos visibles ocupan las secuencias 10–40.000 y un producto archivado tiene la secuencia 625, se mueve **antes** de escribir ningún producto visible: todos los productos ocultos dentro del rango visible pasan detrás de la secuencia más alta de la base de datos, manteniendo su orden relativo. Los ocultos que ya están fuera del rango no se tocan. Si alguno de estos movimientos falla, en esa ejecución no se escriben los productos visibles.
 
-Este enfoque previene errores de restricción de unicidad y asegura actualizaciones limpias.
+### ¿Por qué una sola pasada?
+
+`website_sequence` no tiene restricción de unicidad, así que cada producto puede escribirse directamente en su posición final. La versión 1 movía primero todos los productos a una secuencia temporal y luego a la definitiva: el doble de escrituras y, durante toda la ejecución, la tienda mostraba un orden revuelto (los productos ya movidos se hundían al final). La versión 2 escribe cada producto una sola vez, solo si cambia de posición y empezando por los mejores, así que el principio de cada categoría queda bien en minutos y las siguientes ejecuciones solo tocan lo que se ha movido.
 
 ---
 
@@ -324,10 +306,10 @@ Este enfoque previene errores de restricción de unicidad y asegura actualizacio
 Contiene resultados detallados de optimización con los siguientes campos:
 
 - `timestamp`: Fecha y hora ISO de la ejecución
-- `total_products_analyzed`: Cantidad total de productos procesados
-- `dry_run`: Booleano indicando si fue una ejecución de prueba
-- `updates`: Array con todos los cambios de secuencia por producto
-  - Para cada producto: `id`, `name`, `current_sequence`, `new_sequence`, `criteria_met`, `score`, `active`, `published`
+- `sales_days` / `sales_metric`: Ajustes usados en la ejecución
+- `products`: Array con todos los productos visibles en orden de ranking
+- `hidden_moves`: Productos ocultos movidos fuera del rango visible (`id`, `name`, `current_sequence`, `new_sequence`)
+  - Para cada producto: `id`, `name`, `current_sequence`, `new_sequence`, `is_change`, `available`, `criteria_met`, `revenue`, `units`, `list_price`
 - `log`: Registro completo de la ejecución
 
 ### Salida de Consola
@@ -335,17 +317,15 @@ Contiene resultados detallados de optimización con los siguientes campos:
 Durante la ejecución verás:
 
 - **Indicadores de progreso** con emojis en tiempo real
-- **Estadísticas de resumen**:
-  - Total de productos en la base de datos
-  - Desglose por estado (Activo+Publicado, Solo Activo, Solo Publicado, Inactivo)
-  - Productos con categorías, imágenes, descripciones
-  - Total de productos a actualizar
-  - Productos con cambios de secuencia
-- **Vista previa de productos** (en modo verbose):
-  - Top 10 productos de mayor prioridad
-  - Cambios de secuencia (antes → después)
-  - Criterios cumplidos (X/3)
-  - Indicadores de estado con emojis
+- **Estadísticas resumen**:
+  - Productos visibles en la tienda
+  - Productos con categorías, imágenes y descripciones
+  - Productos con stock y con datos de ventas
+  - Productos ocultos movidos fuera del rango visible
+  - Productos con cambio de secuencia, velocidad de escritura y tiempo restante
+- **Vista previa de productos** (con `--verbose` o `--preview-category`):
+  - Top 20 productos con su nueva secuencia
+  - Facturación y unidades vendidas, criterios cumplidos (X/3) y marca `[sin stock]`
 - **Advertencias o errores** encontrados durante el procesamiento
 
 ---
@@ -384,27 +364,24 @@ Durante la ejecución verás:
 - O crea un usuario dedicado con permisos completos de administración
 - Verifica que el usuario no está restringido a compañías/almacenes específicos
 
-#### 4. El Script se Cuelga o Expira (Timeout)
+#### 4. El Script Va Lento
 
-**Causa**: Gran conjunto de datos de productos o conexión de red lenta
+**Causa**: Cada escritura es una llamada XML-RPC; la velocidad depende del servidor y de la red
 
 **Solución**:
-- El script maneja lotes de 500 productos automáticamente
-- Para bases de datos grandes (10,000+ productos), la ejecución puede tomar 10-30 minutos
-- Verifica la velocidad de tu conexión a internet
-- Incluye un retraso de 0.5 segundos entre lotes por diseño (gentil con el servidor)
-- Si persiste, considera ejecutar durante horas de menor tráfico
+- Solo se escriben los productos que cambian de posición; las siguientes ejecuciones son mucho más rápidas que la primera
+- Sube `--workers` (p. ej. 6–8) si el servidor lo aguanta; bájalo si ves timeouts o errores 502
+- Ejecuta en horas de poco tráfico
 
-#### 5. "Phase 1 failed for product X: ..."
+#### 5. "❌ producto X: ..." en el log
 
-**Causa**: Actualización de secuencia temporal falló para un producto específico
+**Causa**: Falló la escritura de un producto concreto (los errores de red se reintentan 3 veces)
 
 **Solución**:
 - Verifica el estado del servidor de Odoo
-- Confirma que el producto no ha sido eliminado
-- Busca reglas/restricciones conflictivas en el campo `website_sequence`
-- Intenta ejecutar nuevamente más tarde
-- Revisa el mensaje de error completo en el archivo de log
+- Busca reglas/restricciones conflictivas en `website_sequence`
+- Vuelve a ejecutar: solo se escriben los productos que siguen fuera de su sitio
+- Revisa el mensaje de error completo en el log
 
 #### 6. Algunos Productos No Se Optimizan
 
